@@ -5,6 +5,12 @@ on:
     branches:
       - main
 
+# One production deploy at a time: a second merge waits for the running
+# upload to finish instead of writing to the server in parallel.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -88,6 +94,36 @@ jobs:
               -T "$file" "sftp://$FTP_SERVER:22/$file"
           done
 
+      - name: Purge Cloudflare cache
+        env:
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          # 2026-08 incident: Cloudflare edge cached an error response for
+          # www.ismr.online/ and /sitemap.xml from before a redirect-loop fix
+          # was deployed. The origin fix worked immediately, but the stale
+          # edge cache kept serving the broken page to Google/visitors for
+          # weeks because nothing ever purged it. Purge on every deploy so a
+          # fixed origin is never masked by a stale cached response again.
+          if [ -z "$CF_ZONE_ID" ] || [ -z "$CF_API_TOKEN" ]; then
+            echo "::warning::CF_ZONE_ID or CF_API_TOKEN secret not set — skipping Cloudflare purge. Smoke test below may see stale cached content."
+            exit 0
+          fi
+          RESPONSE=$(curl -s -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{"purge_everything":true}')
+          echo "$RESPONSE"
+          SUCCESS=$(echo "$RESPONSE" | jq -r '.success')
+          if [ "$SUCCESS" != "true" ]; then
+            echo "::error::Cloudflare cache purge failed — see response above. Live site may keep serving stale/cached content until TTL expires."
+            exit 1
+          fi
+          echo "Cloudflare cache purged."
+          # Give the purge a few seconds to propagate across edge PoPs before
+          # the smoke test below checks the bare (non-cache-busted) URLs.
+          sleep 8
+
       - name: Smoke test live site
         run: |
           # Catches the class of outage from 2026-05/06: origin misconfig or a
@@ -95,14 +131,20 @@ jobs:
           # response on some paths while others (e.g. a cached homepage) still
           # look fine. Fails the deploy loudly instead of it going unnoticed
           # for weeks (which is what happened before Google indexing collapsed).
+          #
+          # These URLs are checked WITHOUT a cache-busting query string —
+          # deliberately, so this test sees exactly what a real visitor or
+          # Googlebot sees (the bare URL, post cache-purge above). A 2026-08
+          # incident showed that a cache-busted check can pass indefinitely
+          # while the real, bare URL stays broken behind a stale edge cache.
           set -e
-          BUST="smoketest=${{ github.run_id }}"
           URLS=(
-            "https://ismr.online/?$BUST"
-            "https://www.ismr.online/?$BUST"
-            "https://ismr.online/repair-guides/?$BUST"
-            "https://ismr.online/diagnostics/?$BUST"
-            "https://ismr.online/sitemap.xml?$BUST"
+            "https://ismr.online/"
+            "https://www.ismr.online/"
+            "http://www.ismr.online/"
+            "https://ismr.online/repair-guides/"
+            "https://ismr.online/diagnostics/"
+            "https://ismr.online/sitemap.xml"
           )
           FAILED=0
           for url in "${URLS[@]}"; do
@@ -115,7 +157,7 @@ jobs:
               continue
             fi
             if echo "$BODY" | grep -qi "does not yet support HTTPS\|HTTPS Not Available"; then
-              echo "::error::$url served Hetzner's no-SSL-certificate error page — origin/Cloudflare SSL mode issue"
+              echo "::error::$url served Hetzner's no-SSL-certificate error page — origin/Cloudflare SSL mode issue, or a stale edge cache if this URL was recently fixed"
               FAILED=1
               continue
             fi

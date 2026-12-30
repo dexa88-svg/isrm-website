@@ -1,0 +1,48 @@
+name: PR checks
+
+# Runs the same install, test and build as the deploy, before a merge.
+# No secrets, no upload, no IndexNow ping.
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate content and run tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Check crawling files
+        run: |
+          test -s dist/robots.txt
+          test -s dist/sitemap.xml
+          if grep -qiE '^[[:space:]]*Disallow:[[:space:]]*/[[:space:]]*$' dist/robots.txt; then
+            echo "::error::robots.txt blocks the whole site"
+            exit 1
+          fi
+          # An HTTPS redirect on the origin loops under Cloudflare Flexible SSL (see CLAUDE.md)
+          if grep -vE '^[[:space:]]*#' dist/.htaccess | grep -q '%{HTTPS}'; then
+            echo "::error::.htaccess has an HTTPS condition"
+            exit 1
+          fi
